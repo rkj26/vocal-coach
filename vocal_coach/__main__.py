@@ -1,10 +1,12 @@
-"""Singing-coach CLI.
+"""Vocal-coach CLI.
 
 Usage:
-  python -m singing_coach analyze   --backing back.wav --vocal me.wav [--key Dmaj] [--align]
-  python -m singing_coach tuner     [--key Dmaj]
-  python -m singing_coach tune-rec  --recording scales.wav [--key Dmaj]
-  python -m singing_coach live      --backing back.wav [--key Dmaj]
+  python -m vocal_coach analyze   --backing back.wav --vocal me.wav [--key Dmaj] [--align]
+  python -m vocal_coach quality   --backing back.wav --vocal me.wav
+  python -m vocal_coach plot      --backing back.wav --vocal me.wav [--out plot.png]
+  python -m vocal_coach tuner     [--key Dmaj]
+  python -m vocal_coach tune-rec  --recording scales.wav [--key Dmaj]
+  python -m vocal_coach live      --backing back.wav [--key Dmaj]
 
 Common opts: --engine {pyin,crepe}  --sr 22050  --tolerance 50
 """
@@ -16,7 +18,7 @@ import sys
 
 
 def main(argv: list[str] | None = None) -> int:
-    p = argparse.ArgumentParser(prog="singing_coach")
+    p = argparse.ArgumentParser(prog="vocal_coach")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     # ---- analyze ----
@@ -31,6 +33,25 @@ def main(argv: list[str] | None = None) -> int:
     a.add_argument("--tolerance", type=float, default=50.0, help="Cents")
     a.add_argument("--json", dest="out_json", default=None,
                    help="Also write the report as JSON to this path")
+
+    # ---- plot ----
+    pl = sub.add_parser("plot", help="Render a pitch graph (backing vs vocal) as PNG")
+    pl.add_argument("--backing", required=True)
+    pl.add_argument("--vocal", required=True)
+    pl.add_argument("--out", dest="out_path", default=None,
+                    help="Output PNG path (default: <vocal>.pitch.png)")
+    pl.add_argument("--sr", type=int, default=22050)
+    pl.add_argument("--engine", choices=["pyin", "crepe"], default="pyin")
+    pl.add_argument("--align", action="store_true")
+    pl.add_argument("--tolerance", type=float, default=50.0)
+
+    # ---- quality ----
+    q = sub.add_parser("quality", help="Voice-quality report: vibrato, timing, breath, tone")
+    q.add_argument("--backing", required=True)
+    q.add_argument("--vocal", required=True)
+    q.add_argument("--sr", type=int, default=22050)
+    q.add_argument("--engine", choices=["pyin", "crepe"], default="pyin")
+    q.add_argument("--json", dest="out_json", default=None)
 
     # ---- tuner ----
     t = sub.add_parser("tuner", help="Live mic tuner")
@@ -77,6 +98,25 @@ def main(argv: list[str] | None = None) -> int:
             cents_tolerance=args.tolerance, out_json=args.out_json,
         )
         print(format_report(report))
+        return 0
+
+    if args.cmd == "plot":
+        from .plot import render_pitch_plot
+        out = render_pitch_plot(
+            backing_path=args.backing, vocal_path=args.vocal,
+            out_path=args.out_path, sr=args.sr, engine=args.engine,
+            align=args.align, cents_tolerance=args.tolerance,
+        )
+        print(f"Wrote {out}")
+        return 0
+
+    if args.cmd == "quality":
+        from .quality import analyze_quality, format_quality_report
+        report = analyze_quality(
+            backing_path=args.backing, vocal_path=args.vocal,
+            sr=args.sr, engine=args.engine, out_json=args.out_json,
+        )
+        print(format_quality_report(report))
         return 0
 
     if args.cmd == "tuner":

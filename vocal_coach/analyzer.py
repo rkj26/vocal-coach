@@ -19,8 +19,9 @@ class Issue:
     target_note: str
     sung_note: str
     median_cents_off: float
+    octave_diff: int      # signed octaves: sung minus target (0 = same octave)
     direction: str        # "flat" | "sharp"
-    severity: str         # "minor" | "major" | "wrong-note"
+    severity: str         # "minor" | "major" | "wrong-note" | "octave"
     suggestion: str
 
 
@@ -98,12 +99,19 @@ def compare_tracks(
     f0_b = backing_pt.f0
     times = backing_pt.times
 
-    cents = np.full_like(f0_v, np.nan, dtype=float)
+    raw_cents = np.full_like(f0_v, np.nan, dtype=float)
     mask = (~np.isnan(f0_v)) & (~np.isnan(f0_b))
-    cents[mask] = 1200.0 * np.log2(f0_v[mask] / f0_b[mask])
+    raw_cents[mask] = 1200.0 * np.log2(f0_v[mask] / f0_b[mask])
 
-    off = np.abs(cents) > cents_tolerance
-    off &= ~np.isnan(cents)
+    # Separate octave offset from in-octave error. A singer who can't reach
+    # the original's range still hits the right pitch class — that's an octave
+    # issue, not a wrong-note. Round to the nearest octave; the remainder is
+    # the true in-tune/out-of-tune signal.
+    octave_diff = np.where(mask, np.round(raw_cents / 1200.0), 0).astype(int)
+    cents = np.where(mask, raw_cents - 1200.0 * octave_diff, np.nan)
+
+    off = (np.abs(cents) > cents_tolerance) | (octave_diff != 0)
+    off &= ~np.isnan(raw_cents)
 
     issues: list[Issue] = []
     i = 0
@@ -118,15 +126,21 @@ def compare_tracks(
         t0, t1 = times[i], times[j - 1]
         if (t1 - t0) >= min_region_seconds:
             seg_cents = cents[i:j]
+            seg_octave = octave_diff[i:j]
             seg_target = f0_b[i:j]
             seg_sung = f0_v[i:j]
             med = float(np.nanmedian(seg_cents))
+            # Use the mode octave_diff over the segment (most-common integer).
+            unique, counts = np.unique(seg_octave, return_counts=True)
+            oct_med = int(unique[np.argmax(counts)])
             target_med = float(np.nanmedian(seg_target))
             sung_med = float(np.nanmedian(seg_sung))
             tgt_note = midi_to_name(hz_to_midi(target_med))
             sung_note = midi_to_name(hz_to_midi(sung_med))
             direction = "sharp" if med > 0 else "flat"
-            if abs(med) > 200:
+            if oct_med != 0 and abs(med) <= cents_tolerance:
+                sev = "octave"
+            elif abs(med) > 200:
                 sev = "wrong-note"
             elif abs(med) > 100:
                 sev = "major"
@@ -138,15 +152,23 @@ def compare_tracks(
                 target_note=tgt_note,
                 sung_note=sung_note,
                 median_cents_off=round(med, 1),
+                octave_diff=oct_med,
                 direction=direction,
                 severity=sev,
-                suggestion=_suggest(sev, direction, tgt_note, sung_note, med, t1 - t0),
+                suggestion=_suggest(sev, direction, tgt_note, sung_note, med, t1 - t0, oct_med),
             ))
         i = j
     return issues
 
 
-def _suggest(sev: str, direction: str, target: str, sung: str, cents: float, dur: float) -> str:
+def _suggest(sev: str, direction: str, target: str, sung: str, cents: float, dur: float, octave_diff: int = 0) -> str:
+    if sev == "octave":
+        n_oct = abs(octave_diff)
+        where = "below" if octave_diff < 0 else "above"
+        plural = "s" if n_oct > 1 else ""
+        return (f"Right note, wrong octave — you sang {sung} ({n_oct} octave{plural} {where} "
+                f"the target {target}). If the original range is out of reach, transpose the "
+                f"backing or commit to singing the whole phrase in your octave.")
     if sev == "wrong-note":
         return (f"Wrong note — you sang ~{sung} instead of {target}. "
                 f"Practice this interval slowly with a piano or drone on {target}.")
@@ -211,16 +233,24 @@ def format_report(report: dict) -> str:
     lines = []
     lines.append(f"Engine: {report['engine']}  Aligned: {report['aligned']}  "
                  f"Tolerance: ±{report['cents_tolerance']}¢")
+    n_oct = sum(1 for i in report["issues"] if i["severity"] == "octave")
+    n_wrong = sum(1 for i in report["issues"] if i["severity"] == "wrong-note")
+    n_major = sum(1 for i in report["issues"] if i["severity"] == "major")
+    n_minor = sum(1 for i in report["issues"] if i["severity"] == "minor")
     lines.append(f"Voiced-overlap: {report['voiced_overlap_fraction']*100:.1f}%   "
-                 f"Issues: {report['issue_count']}")
+                 f"Issues: {report['issue_count']}  "
+                 f"(octave={n_oct}, wrong-note={n_wrong}, major={n_major}, minor={n_minor})")
     if report.get("key"):
         lines.append(f"Key: {report['key']}")
     lines.append("-" * 72)
     for i in report["issues"]:
+        oct_tag = ""
+        if i.get("octave_diff"):
+            oct_tag = f" oct{i['octave_diff']:+d}"
         lines.append(
             f"[{i['start']:>6.2f}s – {i['end']:>6.2f}s] "
             f"{i['severity']:<10} target {i['target_note']:<4} "
-            f"sung {i['sung_note']:<4} "
+            f"sung {i['sung_note']:<4}{oct_tag} "
             f"{i['median_cents_off']:+6.1f}¢ ({i['direction']})\n"
             f"        → {i['suggestion']}"
         )
